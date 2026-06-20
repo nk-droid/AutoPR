@@ -1,5 +1,10 @@
 # AutoPR - AI-Powered GitHub Issue-to-PR Automation
 
+![tests](https://github.com/nk-droid/AutoPR/actions/workflows/test.yml/badge.svg)
+![lint](https://github.com/nk-droid/AutoPR/actions/workflows/lint.yml/badge.svg)
+![security](https://github.com/nk-droid/AutoPR/actions/workflows/security.yml/badge.svg)
+![docker](https://github.com/nk-droid/AutoPR/actions/workflows/docker-build.yml/badge.svg)
+
 AutoPR turns GitHub webhook events into queued workflow runs. The system triages issues, plans code changes, generates patches, runs QA gates, publishes branches, opens pull requests, reviews merge readiness, and merges approved pull requests when remote GitHub actions are enabled.
 
 The implementation uses FastAPI, Redis, Ray, LangGraph, SQLAlchemy/PostgreSQL, OpenTelemetry, Prometheus, Tempo, Loki, and Grafana. The codebase is organized around production backend concerns: event intake, queue isolation, durable run state, agent orchestration, QA execution, policy gates, observability, and human review.
@@ -10,7 +15,7 @@ The implementation uses FastAPI, Redis, Ray, LangGraph, SQLAlchemy/PostgreSQL, O
 
 ![AutoPR Architecture](docs/architecture.png)
 
-The detailed architecture note lives in `docs/architecture.md`.
+The detailed architecture note lives in [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -56,7 +61,7 @@ GET  /metrics
 
 ### 2. Redis Queue
 
-`infra/redis/webhook_queue.py` implements the Redis-backed queue. It separates pending, processing, and dead-letter jobs with these configured keys:
+[`infra/redis/webhook_queue.py`](infra/redis/webhook_queue.py) implements the Redis-backed queue. It separates pending, processing, and dead-letter jobs with these configured keys:
 
 ```text
 autopr:webhook:queue
@@ -68,15 +73,15 @@ The queue stores webhook jobs and human-review resume jobs. Failed jobs re-enter
 
 ### 3. Worker Dispatcher
 
-`apps/worker/main.py` runs the dispatcher loop. It reserves messages from Redis, dispatches webhook or resume jobs, acknowledges successful work, requeues failed work, records dead-letter rows, and sends dead-letter notifications.
+[`apps/worker/main.py`](apps/worker/main.py) runs the dispatcher loop. It reserves messages from Redis, dispatches webhook or resume jobs, acknowledges successful work, requeues failed work, records dead-letter rows, and sends dead-letter notifications.
 
 This process runs separately from the API service, so webhook intake stays isolated from LLM calls, repository operations, and QA execution.
 
 ### 4. Coordinator
 
-`core/orchestrator/coordinator.py` executes the workflow. It owns the run model, validates state transitions, executes registered pipeline steps, persists every stage result, handles QA retry loops, creates review requests, and records final run state.
+[`core/orchestrator/coordinator.py`](core/orchestrator/coordinator.py) executes the workflow. It owns the run model, validates state transitions, executes registered pipeline steps, persists every stage result, handles QA retry loops, creates review requests, and records final run state.
 
-The registered steps live in `core/orchestrator/steps/registry.py`.
+The registered steps live in [`core/orchestrator/steps/registry.py`](core/orchestrator/steps/registry.py).
 
 ### 5. Agent Runtime
 
@@ -86,33 +91,33 @@ Implemented agents:
 
 | Agent | Package | Responsibility |
 | ----- | ------- | -------------- |
-| `TriageAgent` | `core/agents/triage` | Extracts the task from the GitHub issue, assesses risk, detects ambiguity, and emits a triage result. |
-| `PlanAgent` | `core/agents/plan` | Drafts implementation steps, maps dependencies, checks ambiguity, and emits a plan output. |
-| `CodeAgent` | `core/agents/code` | Understands each plan step, locates relevant files, generates code changes, validates the output, and emits a code output. |
-| `QAAgent` | `core/agents/qa` | Evaluates code output against lint, test, coverage, and security tool results, then returns structured QA checks. |
-| `PublishAgent` | `core/agents/publish` | Resolves a workspace, applies generated files, commits changes, and pushes the implementation branch. |
-| `PRAgent` | `core/agents/pr` | Builds the pull request payload, opens the PR, and records the PR URL and number. |
-| `ReviewAgent` | `core/agents/review` | Evaluates PR merge readiness, runs an LLM merge-risk review, and returns required actions. |
-| `MergeAgent` | `core/agents/merge` | Prepares merge metadata, merges the approved PR, and returns the merge result. |
+| `TriageAgent` | [`core/agents/triage`](core/agents/triage) | Extracts the task from the GitHub issue, assesses risk, detects ambiguity, and emits a triage result. |
+| `PlanAgent` | [`core/agents/plan`](core/agents/plan) | Drafts implementation steps, maps dependencies, checks ambiguity, and emits a plan output. |
+| `CodeAgent` | [`core/agents/code`](core/agents/code) | Understands each plan step, locates relevant files, generates code changes, validates the output, and emits a code output. |
+| `QAAgent` | [`core/agents/qa`](core/agents/qa) | Evaluates code output against lint, test, coverage, and security tool results, then returns structured QA checks. |
+| `PublishAgent` | [`core/agents/publish`](core/agents/publish) | Resolves a workspace, applies generated files, commits changes, and pushes the implementation branch. |
+| `PRAgent` | [`core/agents/pr`](core/agents/pr) | Builds the pull request payload, opens the PR, and records the PR URL and number. |
+| `ReviewAgent` | [`core/agents/review`](core/agents/review) | Evaluates PR merge readiness, runs an LLM merge-risk review, and returns required actions. |
+| `MergeAgent` | [`core/agents/merge`](core/agents/merge) | Prepares merge metadata, merges the approved PR, and returns the merge result. |
 
-Ray workers instantiate these agents in `infra/ray/actors.py`.
+Ray workers instantiate these agents in [`infra/ray/actors.py`](infra/ray/actors.py).
 
 ### 6. Repository and QA Execution
 
-Repository operations live under `infra/repo_worker` and the publish agent. QA execution lives under `infra/qa` and `infra/ray/jobs/qa.py`.
+Repository operations live under [`infra/repo_worker`](infra/repo_worker) and the publish agent. QA execution lives under [`infra/qa`](infra/qa) and [`infra/ray/jobs/qa.py`](infra/ray/jobs/qa.py).
 
 The QA layer runs:
 
 | Check | Module |
 | ----- | ------ |
-| Lint | `infra/qa/lint_runner.py` |
-| Tests | `infra/qa/test_runner.py` |
-| Coverage | `infra/qa/coverage_runner.py` |
-| Security | `infra/qa/security_runner.py` |
+| Lint | [`infra/qa/lint_runner.py`](infra/qa/lint_runner.py) |
+| Tests | [`infra/qa/test_runner.py`](infra/qa/test_runner.py) |
+| Coverage | [`infra/qa/coverage_runner.py`](infra/qa/coverage_runner.py) |
+| Security | [`infra/qa/security_runner.py`](infra/qa/security_runner.py) |
 
 ### 7. PostgreSQL Run Store
 
-PostgreSQL is the durable run store. `infra/storage/schema.py` defines these tables:
+PostgreSQL is the durable run store. [`infra/storage/schema.py`](infra/storage/schema.py) defines these tables:
 
 | Table | Stored data |
 | ----- | ----------- |
@@ -122,26 +127,26 @@ PostgreSQL is the durable run store. `infra/storage/schema.py` defines these tab
 | `review_requests` | Pending, decided, and applied human-review requests. |
 | `dead_letter_jobs` | Failed queue messages that exhausted retry attempts. |
 
-`configs/settings.py` provides PostgreSQL connection defaults, and `docker/docker-compose.yml` starts Postgres 16 plus pgAdmin.
+[`configs/settings.py`](configs/settings.py) provides PostgreSQL connection defaults, and [`docker/docker-compose.yml`](docker/docker-compose.yml) starts Postgres 16 plus pgAdmin.
 
 ### 8. LLM Gateway
 
-`infra/llm` provides provider selection, model configuration, rate limits, pricing metadata, callbacks, and gateway execution.
+[`infra/llm`](infra/llm) provides provider selection, model configuration, rate limits, pricing metadata, callbacks, and gateway execution.
 
 Configured providers:
 
-| Provider | Models in `configs/llm_models.yaml` |
+| Provider | Models in [`configs/llm_models.yaml`](configs/llm_models.yaml) |
 | -------- | ----------------------------------- |
 | Ollama | `qwen3-coder`, `deepseek-r1` |
 | Anthropic | `sonnet`, `opus` |
 | Google | `pro`, `flash` |
 | OpenAI | `gpt-4.1`, `gpt-4.1-mini` |
 
-`AUTOPR_LLM_PROVIDER` and `AUTOPR_LLM_MODEL_NAME` select the default provider and model. The gateway enforces requests-per-minute and concurrency caps from `configs/llm_models.yaml`.
+`AUTOPR_LLM_PROVIDER` and `AUTOPR_LLM_MODEL_NAME` select the default provider and model. The gateway enforces requests-per-minute and concurrency caps from [`configs/llm_models.yaml`](configs/llm_models.yaml).
 
 ### 9. Policy and Human Review
 
-`core/policies/engine.py` evaluates deterministic merge policy checks. It blocks high-risk automerge, sensitive path changes, and non-green QA results according to `configs/policies.yaml`.
+[`core/policies/engine.py`](core/policies/engine.py) evaluates deterministic merge policy checks. It blocks high-risk automerge, sensitive path changes, and non-green QA results according to [`configs/policies.yaml`](configs/policies.yaml).
 
 The coordinator creates human-review requests for publish gates and LLM soft gates. `GET /internal/review/decision` records approved or disapproved decisions and enqueues approved resume jobs.
 
@@ -157,7 +162,7 @@ The local Docker stack starts the full observability path:
 | Loki | Stores logs. |
 | Grafana | Displays dashboards and data sources. |
 
-Provisioned dashboards live in `docker/grafana/dashboards`.
+Provisioned dashboards live in [`docker/grafana/dashboards`](docker/grafana/dashboards).
 
 ---
 
@@ -293,11 +298,11 @@ ruff format .
 
 | File | Purpose |
 | ---- | ------- |
-| `configs/settings.py` | Database settings and app defaults. |
-| `configs/llm_models.yaml` | Provider models, pricing metadata, RPM caps, and concurrency caps. |
-| `configs/policies.yaml` | Merge policy gates and sensitive path patterns. |
-| `.env.example` | Local environment template. |
-| `docker/docker-compose.yml` | Local service topology. |
+| [`configs/settings.py`](configs/settings.py) | Database settings and app defaults. |
+| [`configs/llm_models.yaml`](configs/llm_models.yaml) | Provider models, pricing metadata, RPM caps, and concurrency caps. |
+| [`configs/policies.yaml`](configs/policies.yaml) | Merge policy gates and sensitive path patterns. |
+| [`.env.example`](.env.example) | Local environment template. |
+| [`docker/docker-compose.yml`](docker/docker-compose.yml) | Local service topology. |
 
 ---
 
@@ -338,4 +343,3 @@ The current scope excludes:
 * Kubernetes deployment.
 
 ---
-
