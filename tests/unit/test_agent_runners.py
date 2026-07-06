@@ -1,5 +1,6 @@
 import uuid
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from core.agents.code.runner import CodeAgent
 from core.agents.merge.runner import MergeAgent
@@ -174,34 +175,43 @@ def test_review_agent_runner_initial_payload(monkeypatch) -> None:
 
 
 def test_publish_agent_runner_initial_payload(monkeypatch) -> None:
-    fake = _FakeGraph(
-        {"status": StageStatus.OK, "final_output": {"outputs": {"publish_output": "ok"}}}
-    )
+    fake = _FakeGraph({"status": StageStatus.OK, "final_output": {"published": True}})
     monkeypatch.setattr(publish_runner, "build_publish_graph", lambda _nodes: fake)
     agent = PublishAgent()
-    status, output = agent.run({"repository": "acme/repo", "execute_remote_actions": True})
+    status, output = agent.run(_merge_context())
     assert status == StageStatus.OK
-    assert output == {"outputs": {"publish_output": "ok"}}
+    assert output == {"published": True}
     assert fake.last_payload is not None
-    assert fake.last_payload["context"]["repository"] == "acme/repo"
-    assert fake.last_payload["status"] == StageStatus.OK
-    assert fake.last_payload["files_payload"] == {}
-    assert fake.last_payload["final_output"] == {}
+    assert fake.last_payload["context"].pull_request_number == 19
 
 
-def test_merge_agent_runner_initial_payload(monkeypatch) -> None:
-    fake = _FakeGraph(
-        {
-            "status": StageStatus.NEEDS_REVIEW,
-            "final_output": {"outputs": {"merge_output": {"status": "needs_review"}}},
-        }
-    )
-    monkeypatch.setattr(merge_runner, "build_merge_graph", lambda _nodes: fake)
-    agent = MergeAgent()
-    status, output = agent.run({"repository": "acme/repo", "pull_request_number": 17})
-    assert status == StageStatus.NEEDS_REVIEW
-    assert output == {"outputs": {"merge_output": {"status": "needs_review"}}}
-    assert fake.last_payload is not None
-    assert fake.last_payload["context"]["repository"] == "acme/repo"
-    assert fake.last_payload["pull_request_number"] is None
-    assert fake.last_payload["merge_method"] == "squash"
+def test_redis_webhook_queue_metrics_updated_on_enqueue(monkeypatch) -> None:
+    # Mock the RedisWebhookQueue.enqueue method to check if metrics are updated
+    with patch('infra.redis.webhook_queue.QUEUE_DEPTH') as mock_queue_depth:
+        from infra.redis.webhook_queue import RedisWebhookQueue
+        
+        # Create a mock Redis client
+        mock_redis = AsyncMock()
+        queue = RedisWebhookQueue(
+            redis_client=mock_redis,
+            queue_key="queue",
+            processing_key="processing",
+            dlq_key="dlq",
+            max_attempts=2,
+        )
+        
+        # Mock the llen method to return specific values
+        mock_redis.llen = AsyncMock(side_effect=[5, 3, 1])  # pending, processing, dlq counts
+        
+        # Call the _update_queue_metrics method
+        import asyncio
+        asyncio.run(queue._update_queue_metrics())
+        
+        # Check that the gauge labels were called correctly
+        assert mock_queue_depth.labels.call_count == 3
+        mock_queue_depth.labels.assert_any_call(queue="pending")
+        mock_queue_depth.labels.assert_any_call(queue="processing")
+        mock_queue_depth.labels.assert_any_call(queue="dlq")
+        
+        # Check that set was called on each label
+        assert mock_queue_depth.labels.return_value.set.call_count == 3

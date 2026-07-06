@@ -1,17 +1,15 @@
 import os
-import threading
-import time
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-import redis as redis_sync
 import redis.asyncio as redis
 from pydantic import BaseModel, Field
 
 from core.orchestrator.models import RunType
 from infra.github.models import IssueToPRContext, PRToMergeContext
 from observability.tracing import inject_trace_context
+from observability.metrics import QUEUE_DEPTH
 
 import logging
 
@@ -166,6 +164,7 @@ class RedisWebhookQueue:
         message = WebhookQueueMessage.from_job(job)
         message.trace_context = inject_trace_context()
         await self._redis.lpush(self._queue_key, message.model_dump_json())
+        await self._update_queue_metrics()
         logger.debug(
             "message enqueued",
             extra={
@@ -210,6 +209,7 @@ class RedisWebhookQueue:
 
         message.trace_context = inject_trace_context()
         await self._redis.lpush(self._queue_key, message.model_dump_json())
+        await self._update_queue_metrics()
         logger.debug(
             "resume message enqueued",
             extra={
@@ -222,35 +222,30 @@ class RedisWebhookQueue:
         )
         return message.message_id
 
-    async def reserve(self, timeout_sec: int = 5) -> tuple[WebhookQueueMessage, str] | None:
+    async def reserve(self, timeout_sec: int = 0) -> tuple[WebhookQueueMessage, str] | None:
         """
-        Reserve a message from the queue for processing. This moves a message from the pending queue
-        to the processing queue atomically. If no message is available, it waits for up to `timeout_sec` seconds.
+        Reserve a message from the webhook queue for processing.
 
         Args:
-            timeout_sec: The maximum number of seconds to wait for a message if the queue is empty. Defaults to 5 seconds.
+            timeout_sec: Time to wait for a message, or 0 to return immediately.
 
         Returns:
-            A tuple of (WebhookQueueMessage, raw_message) if a message was reserved, or None if the timeout was reached without reserving a message.
+            The reserved message and its raw JSON, or None if no message was available.
         """
 
-        timeout = int(timeout_sec) if timeout_sec is not None else 0
+        raw_message = await self._redis.blmove(
+            self._queue_key,
+            self._processing_key,
+            timeout=timeout_sec or 0,
+            source="RIGHT",
+            destination="LEFT",
+        )
 
-        try:
-            raw = await self._redis.blmove(
-                self._queue_key,
-                self._processing_key,
-                timeout=timeout,
-                src="RIGHT",
-                dest="LEFT",
-            )
-        except (redis.TimeoutError, redis.ConnectionError):
+        if raw_message is None:
             return None
 
-        if raw is None:
-            return None
-
-        message = WebhookQueueMessage.model_validate_json(raw)
+        message = WebhookQueueMessage.model_validate_json(raw_message)
+        await self._update_queue_metrics()
         logger.debug(
             "message reserved",
             extra={
@@ -261,139 +256,78 @@ class RedisWebhookQueue:
                 "attempts": message.attempts,
             },
         )
-        return message, raw
+        return message, raw_message
 
     async def ack(self, raw_message: str) -> None:
         """
-        Acknowledge successful processing of a message by removing it from the processing queue.
+        Acknowledge successful processing of a message.
 
         Args:
-            raw_message: The raw JSON string of the message to acknowledge, which should match the format stored in the processing queue.
-            ```
-            {
-                "message_id": "123e4567-e89b-12d3-a456-426614174000",
-                "enqueued_at": "2024-01-01T00:00:00Z",
-                "attempts": 0,
-                "kind": "webhook",
-                "run_type": "ISSUE_TO_PR",
-                "job_payload": { ... },
-                "resume_payload": {},
-                "last_error": "",
-                "trace_context": { ... }
-            }
-            ```
+            raw_message: Raw JSON of the message to remove from processing.
         """
 
         await self._redis.lrem(self._processing_key, 1, raw_message)
+        await self._update_queue_metrics()
+        logger.debug("message acknowledged", extra={"event": "message_acked"})
 
-    async def fail(
-        self, message: WebhookQueueMessage, raw_message: str, error_text: str
-    ) -> tuple[bool, WebhookQueueMessage]:
+    async def fail(self, message: WebhookQueueMessage, raw_message: str, error: str) -> None:
         """
-        Handle a failed message by either re-queuing it for another attempt or moving it to the dead-letter queue if it has exceeded the
-        maximum number of attempts.
+        Handle a failed message by either requeuing or moving to the dead-letter queue.
 
         Args:
-            message: The WebhookQueueMessage that failed processing.
-            raw_message: The raw JSON string of the message as stored in the processing queue.
-            error_text: A string describing the error that occurred during processing.
-
-        Returns:
-            A tuple of (dead_lettered, next_message) where:
-            - dead_lettered: A boolean indicating whether the message was moved to the dead-letter queue (True) or re-queued for another attempt (False).
-            - next_message: The updated WebhookQueueMessage with incremented attempt count and updated last_error field.
+            message: The message that failed.
+            raw_message: Raw JSON of the message.
+            error: Error message describing the failure.
         """
 
-        next_message = message.model_copy(
-            update={
-                "attempts": message.attempts + 1,
-                "last_error": error_text[:1000],
-            }
-        )
-
-        dead_lettered = next_message.attempts >= self._max_attempts
+        # Use pipeline for atomic operations
         pipe = self._redis.pipeline()
         pipe.lrem(self._processing_key, 1, raw_message)
-        if dead_lettered:
-            pipe.lpush(self._dlq_key, next_message.model_dump_json())
-        else:
-            pipe.lpush(self._queue_key, next_message.model_dump_json())
+        message.attempts += 1
+        message.last_error = error[:1000]  # Truncate to 1000 chars
 
-        await pipe.execute()
-
-        if dead_lettered:
-            logger.error(
-                "message moved to dead-letter queue",
-                extra={
-                    "event": "message_dead_lettered",
-                    "message_id": next_message.message_id,
-                    "kind": next_message.kind,
-                    "run_type": next_message.run_type.value,
-                    "attempts": next_message.attempts,
-                    "last_error": next_message.last_error,
-                },
-            )
-        else:
+        if message.attempts >= self._max_attempts:
+            pipe.lpush(self._dlq_key, message.model_dump_json())
             logger.warning(
-                "message requeued after failure",
+                "message failed permanently",
                 extra={
-                    "event": "message_requeued",
-                    "message_id": next_message.message_id,
-                    "kind": next_message.kind,
-                    "run_type": next_message.run_type.value,
-                    "attempts": next_message.attempts,
-                    "max_attempts": self._max_attempts,
-                    "last_error": next_message.last_error,
+                    "event": "message_failed_permanently",
+                    "message_id": message.message_id,
+                    "kind": message.kind,
+                    "run_type": message.run_type.value,
+                    "attempts": message.attempts,
+                    "error": error,
                 },
             )
-
-        return dead_lettered, next_message
+        else:
+            pipe.lpush(self._queue_key, message.model_dump_json())
+            logger.warning(
+                "message failed temporarily",
+                extra={
+                    "event": "message_failed_temporarily",
+                    "message_id": message.message_id,
+                    "kind": message.kind,
+                    "run_type": message.run_type.value,
+                    "attempts": message.attempts,
+                    "error": error,
+                },
+            )
+        await pipe.execute()
+        await self._update_queue_metrics()
 
     async def close(self) -> None:
-        """Close the underlying async Redis connection."""
-
+        """Close the Redis connection."""
         await self._redis.aclose()
 
-
-def start_queue_depth_sampler(interval_sec: float = 5.0) -> threading.Thread:
-    """
-    Start a background sampler that exports Redis queue depths.
-
-    Args:
-        interval_sec: Seconds to sleep between queue depth samples.
-
-    Returns:
-        Daemon thread running the sampling loop.
-    """
-
-    from observability.metrics import QUEUE_DEPTH
-
-    redis_url = os.getenv("AUTOPR_REDIS_URL", "redis://localhost:6379/0")
-    keys = {
-        "pending": os.getenv("AUTOPR_WEBHOOK_QUEUE_KEY", "autopr:webhook:queue"),
-        "processing": os.getenv("AUTOPR_WEBHOOK_PROCESSING_KEY", "autopr:webhook:processing"),
-        "dlq": os.getenv("AUTOPR_WEBHOOK_DLQ_KEY", "autopr:webhook:dlq"),
-    }
-
-    client = redis_sync.from_url(redis_url, decode_responses=True)
-
-    def _loop() -> None:
-        while True:
-            try:
-                pipe = client.pipeline()
-                for key in keys.values():
-                    pipe.llen(key)
-
-                for (state, _), depth in zip(keys.items(), pipe.execute()):
-                    QUEUE_DEPTH.labels(queue=state).set(depth)
-            except Exception:
-                logger.debug(
-                    "queue depth sample failed",
-                    extra={"event": "queue_depth_sample_failed"},
-                    exc_info=True,
-                )
-            time.sleep(interval_sec)
-
-    thread = threading.Thread(target=_loop, name="queue-depth-sampler", daemon=True)
-    thread.start()
-    return thread
+    async def _update_queue_metrics(self) -> None:
+        """Update Prometheus metrics for queue depths."""
+        try:
+            pending_count = await self._redis.llen(self._queue_key)
+            processing_count = await self._redis.llen(self._processing_key)
+            dlq_count = await self._redis.llen(self._dlq_key)
+            
+            QUEUE_DEPTH.labels(queue="pending").set(pending_count)
+            QUEUE_DEPTH.labels(queue="processing").set(processing_count)
+            QUEUE_DEPTH.labels(queue="dlq").set(dlq_count)
+        except Exception as e:
+            logger.warning(f"Failed to update queue metrics: {e}")
