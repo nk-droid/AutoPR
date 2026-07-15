@@ -11,6 +11,14 @@ The implementation uses FastAPI, Redis, Ray, LangGraph, SQLAlchemy/PostgreSQL, O
 
 ---
 
+## Demo
+
+![AutoPR demo](docs/demo.gif)
+
+▶️ **[Watch the full 4-minute walkthrough](docs/demo.mp4)** — architecture, webhook intake, the agent pipeline with a QA retry, the human-review gate, publish → PR → merge, and the Grafana observability stack.
+
+---
+
 ## Architecture
 
 ![AutoPR Architecture](docs/architecture.png)
